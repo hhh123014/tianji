@@ -1,0 +1,114 @@
+# ============================================================================
+# uv 管理的项目环境（由 conda environment.yml 迁移而来）
+#
+# 迁移原则：
+#   1. conda 的系统级/编译期包（mkl、vc、vc14_runtime、zlib、openssl、tk、
+#      sqlite、bzip2、xz、ca-certificates、libffi、expat、ucrt、tbb…）全部删除
+#      —— 这些由 uv 下载的 CPython 独立发行版自带，不再需要声明。
+#   2. pip 段的传递依赖（anyio、starlette、pydantic-core、typing-extensions、
+#      yarl、multidict、protobuf、google-api-core…）全部删除
+#      —— 交给 uv 解析并固化到 uv.lock，不要在 pyproject 里二次锁定。
+#   3. 只保留「项目直接 import / 直接使用」的顶层依赖，并保持原始精确版本。
+#
+# 使用方式：
+#   uv python pin 3.13.5     # 已写入 .python-version
+#   uv sync                  # 创建 .venv 并安装（依据 uv.lock）
+#   uv run python main.py
+# ============================================================================
+
+[project]
+name = "agent-center"
+version = "0.1.0"
+description = "Agent center service (FastAPI + LangGraph + 多模型接入)"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+
+dependencies = [
+    # ---------------- Web / ASGI 服务 ----------------
+    "fastapi==0.122.0",
+    "uvicorn==0.38.0",
+    "sse-starlette==3.0.3",
+    "python-multipart==0.0.20",
+    "aiofiles==24.1.0",
+    "websocket-client==1.9.0",
+    # ---------------- HTTP / 序列化 / 配置 ----------------
+    "httpx==0.28.1",
+    "aiohttp==3.13.2",
+    "requests>=2.32,<3",          # 原 yml 缺失（仅靠传递依赖存在），此处显式声明
+    "orjson>=3.10,<4",            # 同上：util/JsonUtil.py 直接 import
+    "requests-toolbelt==1.0.0",
+    "pyyaml==6.0.3",
+    "python-dotenv==1.2.1",
+    "python-ulid==3.1.0",
+    "snowflake-id==1.0.2",
+    # ---------------- LangChain / LangGraph 智能体栈 ----------------
+    "langchain==1.1.0",
+    "langchain-core==1.1.0",
+    "langchain-community==0.4.1",
+    "langchain-openai==1.1.0",
+    "langchain-mcp-adapters==0.1.14",
+    "langgraph==1.0.4",
+    "langgraph-checkpoint==3.0.1",
+    "langgraph-checkpoint-postgres==3.0.1",
+    "langgraph-prebuilt==1.0.5",
+    "langgraph-sdk==0.2.10",
+    "mcp==1.22.0",
+    "a2a-sdk==0.3.19",
+    "nest-asyncio==1.6.0",        # main.py 中解决调试器与 asyncio 冲突
+    # ---------------- 模型 SDK ----------------
+    "openai==2.8.1",
+    "dashscope==1.25.11",
+    "tiktoken==0.12.0",
+    # ---------------- 数据 / 存储 ----------------
+    "sqlalchemy==2.0.44",
+    "psycopg[binary,pool]==3.2.13",   # 原 psycopg + psycopg-binary + psycopg-pool 合并为 extras
+    "pymysql==1.1.2",
+    "numpy==2.3.4",
+    "redis==6.4.0",
+    "redisvl==0.12.1",
+    "elasticsearch==8.13.2",
+    "xxhash==3.6.0",
+    "zstandard==0.25.0",
+    # ---------------- 阿里云（凭证 / KMS 加解密） ----------------
+    "alibabacloud-credentials==1.0.3",
+    "alibabacloud-kms20160120==2.3.1",
+    "cryptography==44.0.3",
+    "pycryptodome==3.23.0",
+    # ---------------- 微服务 / 工具 ----------------
+    "nacos-sdk-python==2.0.9",
+    "apscheduler==3.11.1",
+    "pydantic==2.12.5",
+    "pyjwt==2.10.1",
+    "tenacity==9.1.2",
+    "tqdm==4.67.1",
+    # ---------------- 平台相关 ----------------
+    "pywin32==311; sys_platform == 'win32'",   # 原 yml 无条件安装，此处加平台标记
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[tool.uv]
+# 这是一个应用（不是要发布到 PyPI 的包），不要在安装时执行项目自身的构建步骤
+package = false
+
+[[tool.uv.index]]
+url = "https://mirrors.aliyun.com/pypi/simple/"
+default = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
