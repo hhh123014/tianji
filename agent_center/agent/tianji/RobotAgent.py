@@ -1,17 +1,23 @@
 import asyncio
 import uuid
-from typing import AsyncIterable, Optional
+from collections.abc import AsyncIterable
 
-from langchain_core.messages import HumanMessage
-from langgraph.constants import START, END
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.constants import END, START
 from langgraph.graph import StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import StateSnapshot
 
-from agent.BaseAgent import BaseAgent, make_sse_event, format_sse_data, STOP_EVENT
-from agent.tianji import RobotState
-from agent.tianji.nodes import IntentAgent, BuyAgent, ConsultAgent, RecommendAgent, KnowledgeAgent, UnknownAgent
+from agent.BaseAgent import STOP_EVENT, BaseAgent, format_sse_data, make_sse_event
+from agent.tianji.nodes import BuyAgent, ConsultAgent, IntentAgent, KnowledgeAgent, RecommendAgent, UnknownAgent
+from agent.tianji.RobotState import RobotState
+from agent.tianji.tools.CourseInfo import CourseInfo
 from common import INTENT_TO_AGENT
-from config import logger
+from config import get_async_pg_pool, logger
+from dao import chat_session_dao
+from util import JsonUtil
 
 
 # 机器人智能体
@@ -27,19 +33,36 @@ class RobotAgent(BaseAgent):
     }
 
     def __init__(self):
-        self.graph: Optional[CompiledStateGraph] = None
+        self.graph: CompiledStateGraph | None = None
+        self.checkpointer: AsyncPostgresSaver | None = None  # 用于保存会话状态的 Postgres Checkpointer
 
     async def init(self):
+        # ========= 检查数据库中是否存在会话记忆相关的表，如果不存在则创建 ======
+        async_pg_pool = await get_async_pg_pool()
+        conn = None
+        try:
+            conn = await async_pg_pool.getconn()
+            await conn.set_autocommit(True)  # 设置自动提交，不使用显式事务块
+            setup_checkpointer = AsyncPostgresSaver(conn=conn)
+            await setup_checkpointer.setup()  # 如果会话记忆相关的表不存在，会自动创建
+        finally:
+            if conn is not None:
+                await async_pg_pool.putconn(conn)
+
+        # ============ 初始化图 ======
+        # 创建checkpointer是用于实现会话记忆的
+        self.checkpointer = AsyncPostgresSaver(conn=async_pg_pool)
+
+        # 1) 创建图
         graph_builder = StateGraph(RobotState)
 
-        # graph_builder.add_node("buy_agent",BuyAgent().execute)
         # 2) 将所有的节点(函数)添加到图
         for agent_name, agent in self.INTENT_MAPS.items():
             graph_builder.add_node(agent_name, agent.execute)
 
         # 3) 使用边将节点串链起来
         # 3-1) 开始->意图智能体
-        graph_builder.add_edges(START,"intent_agent")
+        graph_builder.add_edge(START, "intent_agent")
 
         # 3-2) 意图智能体->根据条件->分支智能体
         def intent_router_gate(state: RobotState):
@@ -48,28 +71,33 @@ class RobotAgent(BaseAgent):
             logger.debug(f"【IntentAgent】智能体识别到的意图：{intent}")
             return intent
 
-        graph_builder.add_conditional_edges("intent_agent",self.intent_router_gate, INTENT_TO_AGENT)
+        graph_builder.add_conditional_edges("intent_agent", intent_router_gate, INTENT_TO_AGENT)
         # 3-3) 分支智能体->END
         for target in INTENT_TO_AGENT.values():
             graph_builder.add_edge(target, END)
 
         # 4) 编译图
-        self.graph = graph_builder.compile()
-        logger.debug(f"【RobotAgent】编译图完成")
+        self.graph = graph_builder.compile(checkpointer=self.checkpointer)
+        logger.debug("【RobotAgent】编译图完成")
 
     # 执行智能体
     async def execute(self, question: str, session_id: str, user_token: str) -> AsyncIterable[str]:
+        # 更新会话标题（仅在首次提问时写入）
+        chat_session_dao.update_session_title(session_id, question)
+
+        # 清除停止标记
+        self.reset_stop(session_id)
+
         try:
             # 创建请求id
             request_id = uuid.uuid4().hex
 
             # 1) 构建config对象
-            config = {"configurable": {
+            config = RunnableConfig(configurable={
                 "thread_id": session_id,  # 会话id,用于后面区分会话记忆
                 "user_token": user_token,  # 将自定义参数传递给子智能体
                 "request_id": request_id  # 将自定义参数传递给子智能体
-                }
-            }
+            })
 
             # 2) 构建请求消息对象
             inputs = {"messages": HumanMessage(question)}
@@ -78,14 +106,38 @@ class RobotAgent(BaseAgent):
             res = self.graph.astream(
                 input=inputs,  # 输入内容
                 config=config,  # 配置选项
-                stream_mode="messages",  # 流模式
                 subgraphs=True,  # 需要得到子图的输出
+                stream_mode="messages",  # 流模式
             )
+
+            # 定义一个对象用于存储工具输出
+            tool_result = {}
 
             # 4) 返回处理结果
             try:
-                async for node_info, (message, metadata) in res:
-                    #  提前返回消息中的内容
+                async for _node_info, (message, metadata) in res:
+                    # 检查是否收到停止标记
+                    if self.is_stop(session_id):
+                        await res.aclose()
+                        break
+
+                    # 获取消息 tags（例如 IntentAgent）,如果是IntentAgent, 则跳过
+                    tags = metadata.get("tags", [])
+                    if "IntentAgent" in tags:
+                        continue
+
+                    # ToolMessage 是工具输出，不对用户显示
+                    if isinstance(message, ToolMessage):
+                        if (
+                            message.status == "success"
+                            and message.content is not None
+                            and message.name == "query_course_info"
+                        ):
+                            course_info = JsonUtil.to_obj(message.content, CourseInfo)
+                            tool_result[f"courseInfo_{course_info.id}"] = course_info
+                        continue
+
+                    # 提取消息中的内容
                     content = getattr(message, "content", None)
                     if content:
                         yield make_sse_event(1001, content)
@@ -93,6 +145,10 @@ class RobotAgent(BaseAgent):
                 # 客户端中断，也需要安全关闭流
                 await res.aclose()
                 raise
+
+            # 在消息流结束时，将工具输出（tag 1003）追加到输出流
+            if tool_result:
+                yield make_sse_event(1003, tool_result)
         except Exception as e:
             logger.exception(f"RobotAgent error:{e}")
             yield make_sse_event(2001, str(e))
@@ -106,11 +162,51 @@ class RobotAgent(BaseAgent):
 
     # 查询返回会话明细
     async def session_detail(self, user_id: int, session_id: str) -> list:
-        pass
+        # 根据session查询会话详情
+        config = RunnableConfig(configurable={
+            "thread_id": session_id
+        })
+        state_snapshot: StateSnapshot = await self.graph.aget_state(config)
+        messages = state_snapshot.values.get("messages", [])
+
+        result = []
+
+        # 用于临时存储工具返回的消息
+        tool_message: ToolMessage | None = None
+
+        # 遍历消息, 将其中User和AI类型的消息存储到列表中
+        for message in messages:
+            message_type = ""
+            message_content = message.content
+            params = {}
+
+            if isinstance(message, HumanMessage):
+                message_type = "USER"
+            elif isinstance(message, AIMessage):
+                message_type = "ASSISTANT"
+                # 追加图片部分
+                if tool_message is not None and tool_message.name == "query_course_info":
+                    course_info = JsonUtil.to_obj(tool_message.content, CourseInfo)
+                    params = {f"courseInfo_{course_info.id}": course_info}
+                # 用完, 清空
+                tool_message = None
+            elif isinstance(message, ToolMessage):
+                # 如果是工具返回的消息，临时存储到一个变量中
+                tool_message = message
+            else:
+                continue
+
+            if message_type and message_content:
+                result.append({
+                    "type": message_type,
+                    "content": message_content,
+                    "params": params
+                })
+        return result
 
     # 删除会话
     async def delete_session(self, session_id: str):
-        pass
+        await self.checkpointer.adelete_thread(session_id)
 
 
 # 全局 RouterAgent 实例

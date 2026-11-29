@@ -75,6 +75,13 @@ ai:
     base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
     temperature: 0.8
     timeout: 30
+  # LangGraph 会话记忆（checkpointer）所用 Postgres
+  agent:
+    checkpointer:
+      postgres:
+        min: 5            # 最小连接数
+        max: 10           # 最大连接数
+        url: "postgresql://postgres:itheima123@192.168.150.101:5432/postgres?sslmode=disable"
 
 # nacos
 nacos:
@@ -88,3 +95,8 @@ nacos:
     name: agent-center
     namespace: f923fb34-cb0a-4c06-8fca-ad61ea61a3f0
     ip: 192.168.150.1
+# redis
+redis:
+  host: 192.168.150.101
+  port: 6379
+  password: 123321

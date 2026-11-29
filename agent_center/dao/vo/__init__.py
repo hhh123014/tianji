@@ -1,1 +1,2 @@
-from .SessionVO import SessionVO, Example
+from .ChatSessionVO import ChatSessionVO
+from .SessionVO import Example, SessionVO

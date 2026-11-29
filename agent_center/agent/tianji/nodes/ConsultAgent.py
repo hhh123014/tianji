@@ -1,6 +1,7 @@
 from datetime import datetime
 
 from agent.tianji.nodes.BaseNodeAgent import BaseNodeAgent
+from agent.tianji.tools.CourseTools import query_course_info
 
 
 class ConsultAgent(BaseNodeAgent):
@@ -33,3 +34,7 @@ class ConsultAgent(BaseNodeAgent):
     # 注意：在课程咨询智能体的系统提示词中，有{now}当前时间的参数需要填充。
     def system_prompt_params(self):
         return {"now": datetime.now()}
+
+    # 课程咨询智能体需要使用的工具
+    def tools(self):
+        return [query_course_info]

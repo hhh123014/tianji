@@ -3,8 +3,8 @@ from starlette.responses import PlainTextResponse
 
 from agent import AGENTS
 from common import SERVER_PORT
-from config import nacos_config, config_manager, logger
-from web.routers import auth_router, session_router, chat_router
+from config import close_async_pg_pool, config_manager, get_async_pg_pool, logger, nacos_config
+from web.routers import auth_router, chat_router, session_router
 
 # ========================= 创建 FastAPI 实例 =========================
 app = FastAPI(
@@ -68,20 +68,26 @@ def deregister_service():
 
 # ========================= 启动事件(启动 web 服务时执行) =========================
 async def startup():
+    # 开启数据库连接池
+    await get_async_pg_pool()
+
     # 注册服务
     register_service()
 
+    # 初始化所有 Agent
     for agent_id, agent in AGENTS.items():
         await agent.init()
 
 
-
 # ========================= 关闭事件(停止 web 服务时执行) =========================
 async def shutdown():
+    # 关闭数据库连接池
+    await close_async_pg_pool()
+
     # 注销服务
     deregister_service()
 
-#     销毁所有agent
+    # 销毁所有agent
     for agent in AGENTS.values():
         await agent.destroy()
 
@@ -92,8 +98,6 @@ app.add_event_handler("startup", startup)
 
 # 关闭事件：关闭资源、注销服务
 app.add_event_handler("shutdown", shutdown)
-
-
 
 
 # ========================= 路由注册 =========================

@@ -1,12 +1,15 @@
 import random
 import uuid
+from collections import defaultdict
+from datetime import date, datetime
 
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import scoped_session
 
-from config import get_id, config_manager, logger
+from config import config_manager, get_id, logger
 from dao.BaseDAO import BaseDAO
 from dao.pojo import ChatSession
-from dao.vo import SessionVO, Example
+from dao.vo import ChatSessionVO, Example, SessionVO
 
 
 class ChatSessionDAO(BaseDAO):
@@ -56,6 +59,97 @@ class ChatSessionDAO(BaseDAO):
         examples = config_manager.get(f"ai.{agent_id}.session.examples", [])
         examples = random.sample(examples, min(num, len(examples)))
         return [Example(title=e.get('title'), describe=e.get('describe')) for e in examples]
+
+    # ---------------- 会话标题与历史会话 ----------------
+    # 更新会话的标题（仅在原标题为空时写入，保证"首个问题"作为标题）
+    def update_session_title(self, session_id: str, title: str):
+        def _update_session_title(scoped: scoped_session):
+            # 先查询会话是否已经存在标题
+            stmt = select(ChatSession).where(ChatSession.session_id == session_id)  # type: ignore
+            chat_session: ChatSession = scoped.execute(stmt).scalars().first()
+
+            # 如果不存在标题，则设置
+            if chat_session is not None and chat_session.title is None:
+                chat_session.title = title[:100]
+                chat_session.update_time = datetime.now()
+                logger.debug("更新 ChatSession 标题成功：session_id=%s, title=%s", session_id, title)
+
+        self._execute(_update_session_title)
+
+    # 查询历史会话（按时间分组返回）
+    def query_history_session(self, agent_id: int, user_id: int):
+        # 时间分组常量
+        TODAY = "当天"
+        LAST_30_DAYS = "最近30天"
+        LAST_YEAR = "最近1年"
+        MORE_THAN_YEAR = "1年以上"
+
+        def _query_history_session(session: scoped_session):
+            stmt = (select(ChatSession)
+                    .where(ChatSession.agent_id == agent_id)  # type: ignore
+                    .where(ChatSession.user_id == user_id)
+                    .where(ChatSession.title.isnot(None))
+                    .order_by(ChatSession.update_time.asc())
+                    .limit(30))
+
+            chat_sessions = session.execute(stmt).scalars().all()
+            if not chat_sessions:
+                return {}
+
+            chat_session_vo_list = [
+                ChatSessionVO(
+                    session_id=cs.session_id,
+                    title=cs.title,
+                    update_time=cs.update_time
+                )
+                for cs in chat_sessions
+            ]
+
+            # 按时间分组
+            now = date.today()
+            groups = defaultdict(list)
+            for vo in chat_session_vo_list:
+                days = abs((now - vo.update_time.date()).days)
+                if days == 0:
+                    key = TODAY
+                elif days <= 30:
+                    key = LAST_30_DAYS
+                elif days <= 365:
+                    key = LAST_YEAR
+                else:
+                    key = MORE_THAN_YEAR
+                groups[key].append(vo)
+
+            # 按顺序返回
+            order = [MORE_THAN_YEAR, LAST_YEAR, LAST_30_DAYS, TODAY]
+            return {key: groups[key] for key in order if key in groups}
+
+        return self._execute(_query_history_session)
+
+    # 删除历史会话
+    def delete_history_session(self, agent_id: int, user_id: int, session_id: str):
+        def _delete_history_session(session: scoped_session):
+            stmt = (delete(ChatSession)
+                    .where(ChatSession.agent_id == agent_id)  # type: ignore
+                    .where(ChatSession.user_id == user_id)
+                    .where(ChatSession.session_id == session_id))
+            session.execute(stmt)
+
+        self._execute(_delete_history_session)
+        return {"status": "ok"}
+
+    # 更新历史会话标题
+    def update_history_session(self, agent_id: int, user_id: int, session_id: str, title: str):
+        def _update_history_session(session: scoped_session):
+            stmt = (update(ChatSession)
+                    .where(ChatSession.agent_id == agent_id)  # type: ignore
+                    .where(ChatSession.user_id == user_id)
+                    .where(ChatSession.session_id == session_id)
+                    .values(title=title[:100]))  # 限制标题长度
+            session.execute(stmt)
+
+        self._execute(_update_history_session)
+        return {"status": "ok", "message": "ok"}
 
 
 # 全局 ChatSessionDAO 实例

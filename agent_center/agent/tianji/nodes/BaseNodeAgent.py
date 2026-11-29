@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
+from langchain_core.messages import SystemMessage
 from langchain_core.runnables import RunnableConfig
 
 from agent.tianji.RobotState import RobotState
@@ -24,7 +25,7 @@ class BaseNodeAgent(ABC):
         self.api_key = config_manager.get("ai.openai.api-key")
         self.base_url = config_manager.get("ai.openai.base-url")
         self.temperature = float(config_manager.get("ai.openai.temperature", 0.7))
-        self.timeout = int(config_manager.get(f"ai.openai.timeout", 60))
+        self.timeout = int(config_manager.get("ai.openai.timeout", 60))
 
         # 初始化 LLM
         self.llm = init_chat_model(
@@ -40,7 +41,8 @@ class BaseNodeAgent(ABC):
         # 创建LangChain Agent（自动加载 tools）
         self.agent = create_agent(
             model=self.llm,
-            tools=self.tools()
+            tools=self.tools(),
+            context_schema=ToolContext  # 工具运行时上下文类型
         )
 
     # 智能体使用到的tools
@@ -80,8 +82,17 @@ class BaseNodeAgent(ABC):
             new_messages.append(system_msg)
 
         # 2) 调用大模型智能体执行推理
+        # 获取到配置中的自定义参数, 用于后续调用大模型
+        configurable = config.get("configurable") or {}
+        user_token = configurable.get("user_token", "")
+        request_id = configurable.get("request_id", "")
         res = await self.agent.ainvoke(
-            input={"messages": new_messages}
+            input={"messages": new_messages},
+            context=ToolContext(
+                user_token=user_token,
+                request_id=request_id
+            ),
+            config=config
         )
 
         # 3)交给子类最终处理
